@@ -127,7 +127,8 @@ HELIUM_TURN_GAP_S = 1.0            # assistant silence that ends a turn (re-allo
 # (e.g. 2.0) instead -- silence has no lip-sync to protect.
 # HELIUM_LIPSYNC_SAFE_CFG = False keeps the values from the cell above.
 HELIUM_LIPSYNC_SAFE_CFG = True
-if EMOTION_MODE == "helium" and HELIUM_LIPSYNC_SAFE_CFG:
+# Applied in "fixed" mode too, so a fixed-vs-helium A/B compares the same CFG.
+if EMOTION_MODE != "ser" and HELIUM_LIPSYNC_SAFE_CFG:
     EMOTION_CFG_SCALE = 1.5          # was 3.0
     EMOTION_CFG_BOOST_HAPPY = 1.3    # was 2.0 (effective happy 1.95 instead of 6.0)
     EMOTION_SWITCH_RAMP_CHUNKS = 3   # was 2   (softer expression switches)
@@ -603,6 +604,113 @@ else:
     print(f"EMOTION_MODE={EMOTION_MODE} — helium monitor not applicable.")
 """
 
+DIAG_CELL = r'''# LIP-SYNC DIAGNOSTICS -- talk to the avatar for 1-2 minutes, then run this cell.
+# 1. Are the fixes really live in the RUNNING server (not just on disk)?
+# 2. Does the GPU thread keep real time? One 0.96 s chunk must cost < 960 ms
+#    (moshi x12 + adapter + FM + render). If it doesn't, video falls behind the
+#    already-queued voice -> "voice plays but the lips don't move / lag",
+#    independent of the emotion code.
+# 3. Which emotions were applied, and how often did they switch?
+# Paste the whole output when reporting a lip-sync problem.
+import glob
+import re
+import numpy as np
+
+
+def _diag_read(p):
+    try:
+        return Path(p).read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+
+_dlog = _diag_read(LOG_PATH)
+if "[GPU][chunk#" not in _dlog:
+    _alt = sorted(glob.glob(str(Path(IMTALKER_DIR) / "logs" / "server_*.log")), key=os.path.getmtime)
+    if _alt:
+        _dlog = _diag_read(_alt[-1])
+_fm_src = _diag_read(Path(IMTALKER_DIR) / "generator" / "FM.py")
+_html_src = _diag_read(Path(IMTALKER_DIR) / "static" / "index_v3_binary_fullscreen_aj_nodrop.html")
+_hel_src = _diag_read(Path(IMTALKER_DIR) / "helium_emotion.py")
+
+_dcmd, _denv = [], {}
+for _pid in find_pids_on_port(PORT):
+    try:
+        _parts = [x.decode(errors="ignore") for x in Path(f"/proc/{_pid}/cmdline").read_bytes().split(b"\0")]
+        if any("liveTry" in x for x in _parts):
+            _dcmd = _parts
+            _denv = dict(x.decode(errors="ignore").split("=", 1)
+                         for x in Path(f"/proc/{_pid}/environ").read_bytes().split(b"\0") if b"=" in x)
+    except Exception:
+        pass
+
+
+def _darg(name):
+    if name in _dcmd:
+        i = _dcmd.index(name)
+        nxt = _dcmd[i + 1] if i + 1 < len(_dcmd) else ""
+        return "(flag)" if (not nxt or nxt.startswith("--")) else nxt
+    return "(not passed)"
+
+
+print("== 1. Are the fixes live? ==")
+print(f"  server process found on port {PORT}: {bool(_dcmd)}")
+for _label, _ok in [
+    ("helium_emotion.py on disk is V3", "HELIUM_EMOTION_RUNTIME_V3" in _hel_src),
+    ("RUNNING server loaded V3 (log 'runtime=V3')", "runtime=V3" in _dlog),
+    ("FM.py happy-boost blend patch", "HELIUM_FM_BOOST_BLEND_V1" in _fm_src),
+    ("player canvas restore() fix", "HELIUM_PLAYER_RESTORE_FIX_V1" in _html_src),
+]:
+    print(f"  [{'OK' if _ok else 'MISSING'}] {_label}")
+if _dcmd:
+    for _a in ("--helium_emotion", "--emotion_id", "--a_cfg_scale", "--emotion_cfg_scale",
+               "--emotion_cfg_boost_happy", "--emotion_cfg_scale_silence",
+               "--a_cfg_scale_silence", "--emotion_switch_ramp_chunks", "--nfe"):
+        print(f"  {_a:30s} = {_darg(_a)}")
+    for _k in ("HELIUM_MAX_SWITCHES_PER_TURN", "HELIUM_BATCH_STEPS", "HELIUM_TURN_GAP_S"):
+        print(f"  env {_k:26s} = {_denv.get(_k, '(unset)')}")
+print("  (any MISSING / old value => re-run from Step 12 down to Launch, restart the")
+print("   server, then HARD-refresh the browser tab: Ctrl+Shift+R)")
+
+print("\n== 2. Real-time budget (per 0.96 s chunk, assistant + idle chunks) ==")
+_rx = re.compile(r"\[GPU\]\[chunk#(\d+)\] moshi=(\d+)ms helium=(\d+)ms fm=(\d+)ms "
+                 r"render\+jpeg=(\d+)ms frames=(\d+) produce_latency=(\d+)ms frame_q=(-?\d+)")
+_rows = np.array([[float(v) for v in m.groups()] for m in _rx.finditer(_dlog)])
+if len(_rows):
+    _cost = _rows[:, 1] + _rows[:, 2] + _rows[:, 3] + _rows[:, 4]
+    for _name, _col in (("moshi(12 steps)", _rows[:, 1]), ("adapter", _rows[:, 2]),
+                        ("fm", _rows[:, 3]), ("render+jpeg", _rows[:, 4]), ("TOTAL", _cost)):
+        print(f"  {_name:16s} median={np.median(_col):6.0f}ms  p95={np.percentile(_col, 95):6.0f}ms  "
+              f"max={np.max(_col):6.0f}ms")
+    _over = int((_cost > 960).sum())
+    print(f"  chunks: {len(_rows)}   over 960 ms budget: {_over} ({100.0 * _over / len(_rows):.1f}%)")
+    print(f"  frame_q depth: min={int(_rows[:, 7].min())} median={int(np.median(_rows[:, 7]))} "
+          f"(~25 = 1 s jitter buffer is healthy; near 0 = video starving)")
+else:
+    print("  no [GPU][chunk#] lines in the log yet (talk to the avatar first)")
+for _pat, _what in (("OVER-BUDGET chunk#", "over-budget warnings"),
+                    ("[AJ][VIDEO] STARVED", "video starvation events"),
+                    ("video backlog: shed", "video frame-shed events"),
+                    ("[HELIUM-EMOTION] feed error", "helium feed errors")):
+    print(f"  {_what:26s}: {_dlog.count(_pat)}")
+_stats = [l for l in _dlog.splitlines() if "[HELIUM-EMOTION] stats" in l]
+print("  " + (_stats[-1].strip() if _stats else "(no [HELIUM-EMOTION] stats line yet)"))
+
+print("\n== 3. Emotion switches ==")
+_sw = [l.strip() for l in _dlog.splitlines() if re.search(r"\[HELIUM-EMOTION\] \w+ -> \w+", l)]
+print(f"  {len(_sw)} switches")
+for _l in _sw[-12:]:
+    print("   ", _l)
+
+print("\n== How to read this ==")
+print("  * TOTAL p95 > 960 ms or STARVED > 0   -> GPU/real-time problem (lips lag/freeze")
+print("    while the voice plays). Not the emotion head: its cost is the stats line above.")
+print("  * Budget fine but mouth still weak     -> run the A/B below.")
+print("  * A/B: set EMOTION_MODE = 'fixed' and EMOTION = 'neutral' in the parameters,")
+print("    re-run env + launch cells. If lip-sync is ALSO bad there, the emotion")
+print("    predictor is not the cause; send this cell's output from both runs.")
+'''
+
 # ---------------------------------------------------------------------------
 # Assemble the new notebook
 # ---------------------------------------------------------------------------
@@ -678,7 +786,8 @@ insertions = {
     i_patch: [code("helium-deploy", DEPLOY_CELL)],
     i_validate: [code("helium-head-check", HEAD_CHECK_CELL),
                  code("helium-replay", REPLAY_CELL)],
-    i_monitor: [code("helium-monitor", MONITOR_CELL)],
+    i_monitor: [code("helium-monitor", MONITOR_CELL),
+                code("lipsync-diagnostics", DIAG_CELL)],
 }
 
 new_cells = []

@@ -28,6 +28,10 @@ What gets wired (SER profile; PLAIN omits `select` — no emotion seam):
            (hidden [1,4096], reply_codes [1,8,1], reply_pcm [1920], live mimi)
   select   helium prediction wins over the SER emotion id
   reset    manager reset per browser session
+  fm       generator/FM.py (next to the server): the happy CFG boost follows
+           the emotion blend instead of jumping at a switch
+           (HELIUM_FM_BOOST_BLEND_V1; own marker, applied even when the server
+           already carries V2; skipped with a note if the anchor is absent)
 
 Run with: --helium_emotion --helium_head_path helium_emotion_head_final.pt
 """
@@ -171,7 +175,130 @@ def _plain_patches():
         ("feed", FEED_ANCHOR, FEED_ANCHOR + FEED_BLOCK),
         ("reset", PLAIN_RESET_ANCHOR, PLAIN_RESET_ANCHOR + RESET_BLOCK),
     ]
+# ---------------------------------------------------------------------------
+# generator/FM.py — happy CFG boost follows the emotion blend
+# (independent marker: applied even when the server already carries V2)
+# ---------------------------------------------------------------------------
+FM_MARKER = "HELIUM_FM_BOOST_BLEND_V1"
+FM_BOOST_ANCHOR = (
+    "        if _emotion_cfg_scale is not None and emotion_id is not None:\n"
+    "            _eid = int(emotion_id.reshape(-1)[0].item()) if torch.is_tensor(emotion_id) else int(emotion_id)\n"
+    "            if _eid == 1:  # happy\n"
+    '                _emotion_cfg_scale = _emotion_cfg_scale * float(getattr(self.opt, "emotion_cfg_boost_happy", 1.0) or 1.0)\n'
+)
+FM_BOOST_BLOCK = (
+    "        # HELIUM_FM_BOOST_BLEND_V1: the happy boost follows emotion_blend. Keyed\n"
+    "        # on the TARGET id only, every mid-speech switch into/out of happy jumped\n"
+    "        # the emotion guidance 1x <-> boost in a single chunk while the emotion\n"
+    "        # bias was still half-blended (mouth pops / locks into a grin). Reads the\n"
+    "        # raw ints the server passes, so there is no per-chunk GPU->CPU sync.\n"
+    "        if _emotion_cfg_scale is not None and emotion_id is not None:\n"
+    '            _boost_happy = float(getattr(self.opt, "emotion_cfg_boost_happy", 1.0) or 1.0)\n'
+    "\n"
+    "            def _boost_eid(v):\n"
+    "                if isinstance(v, int):\n"
+    "                    return v\n"
+    "                return int(torch.as_tensor(v).reshape(-1)[0].item())\n"
+    "\n"
+    "            _boost_mult = _boost_happy if _boost_eid(_emotion_id_raw) == 1 else 1.0\n"
+    "            if _emotion_id_prev_raw is not None and emotion_blend < 1.0:\n"
+    "                _boost_prev = _boost_happy if _boost_eid(_emotion_id_prev_raw) == 1 else 1.0\n"
+    "                _boost_mult = _boost_prev + (_boost_mult - _boost_prev) * emotion_blend\n"
+    "            _emotion_cfg_scale = _emotion_cfg_scale * _boost_mult\n"
+)
+
+
+def patch_fm(fm_path: Path) -> int:
+    """Non-fatal: returns 0 when patched / already patched / not applicable."""
+    if not fm_path.exists():
+        print(f"[patch-fm] {fm_path} not found; skipping the happy-boost blend fix.")
+        return 0
+    src = fm_path.read_text(encoding="utf-8")
+    if FM_MARKER in src:
+        print(f"[patch-fm] {fm_path.name} already patched ({FM_MARKER} present).")
+        return 0
+    n = src.count(FM_BOOST_ANCHOR)
+    if n == 0:
+        print(f"[patch-fm] boost anchor not in {fm_path.name} (emotion patches not applied "
+              "yet, or the upstream changed) — skipping, FM unchanged.")
+        return 0
+    if n != 1:
+        print(f"[patch-fm] ABORT — boost anchor found {n}x (expected 1); FM unchanged.")
+        return 2
+    new_src = src.replace(FM_BOOST_ANCHOR, FM_BOOST_BLOCK)
+    for needed in ("_emotion_id_raw", "_emotion_id_prev_raw", "emotion_blend"):
+        if new_src.find(needed) > new_src.find(FM_MARKER) or new_src.find(needed) < 0:
+            print(f"[patch-fm] ABORT — `{needed}` is not defined before the boost; FM unchanged.")
+            return 2
+    try:
+        compile(new_src, str(fm_path), "exec")
+    except SyntaxError as exc:
+        print(f"[patch-fm] ABORT — patched FM.py does not compile: {exc}")
+        return 3
+    backup = fm_path.with_suffix(fm_path.suffix + ".bak_helium")
+    if not backup.exists():
+        backup.write_text(src, encoding="utf-8")
+    fm_path.write_text(new_src, encoding="utf-8")
+    print(f"[patch-fm] OK — {fm_path.name}: happy CFG boost now follows emotion_blend "
+          f"(backup: {backup.name})")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# static/index_v3_binary_fullscreen_aj_nodrop.html — canvas save()/restore()
+# The "no rotation" edit of drawFrameBitmap() commented out videoCtx.restore()
+# but kept videoCtx.save(): the canvas state stack grew by one entry per frame
+# (25/s) for the whole session.
+# ---------------------------------------------------------------------------
+HTML_MARKER = "HELIUM_PLAYER_RESTORE_FIX_V1"
+HTML_ANCHOR = (
+    "      videoCtx.drawImage(bitmap, dx, dy, dw, dh);\n"
+    "\n"
+    "    }\n"
+)
+HTML_BLOCK = (
+    "      videoCtx.drawImage(bitmap, dx, dy, dw, dh);\n"
+    "      // HELIUM_PLAYER_RESTORE_FIX_V1: must pair with save() above, otherwise the\n"
+    "      // canvas state stack grows by one entry per frame (25/s) all session.\n"
+    "      videoCtx.restore();\n"
+    "    }\n"
+)
+
+
+def patch_html(html_path: Path) -> int:
+    """Non-fatal: returns 0 when patched / already fine / not applicable."""
+    if not html_path.exists():
+        print(f"[patch-html] {html_path} not found; skipping the canvas restore fix.")
+        return 0
+    src = html_path.read_text(encoding="utf-8")
+    if HTML_MARKER in src:
+        print(f"[patch-html] {html_path.name} already patched ({HTML_MARKER} present).")
+        return 0
+    n = src.count(HTML_ANCHOR)
+    if n != 1:
+        print(f"[patch-html] anchor found {n}x in {html_path.name} (rotated player or "
+              "already balanced) — unchanged.")
+        return 0
+    backup = html_path.with_suffix(html_path.suffix + ".bak_helium")
+    if not backup.exists():
+        backup.write_text(src, encoding="utf-8")
+    html_path.write_text(src.replace(HTML_ANCHOR, HTML_BLOCK), encoding="utf-8")
+    print(f"[patch-html] OK — {html_path.name}: videoCtx.restore() paired with save() "
+          f"(backup: {backup.name}). Hard-refresh the browser tab (Ctrl+Shift+R).")
+    return 0
+
+
 def patch(server_path: Path) -> int:
+    rc = patch_server(server_path)
+    if rc != 0:
+        return rc
+    rc = patch_fm(server_path.parent / "generator" / "FM.py")
+    if rc != 0:
+        return rc
+    return patch_html(server_path.parent / "static" / "index_v3_binary_fullscreen_aj_nodrop.html")
+
+
+def patch_server(server_path: Path) -> int:
     src = server_path.read_text(encoding="utf-8")
     if MARKER in src:
         print(f"[patch] {server_path.name} already patched ({MARKER} present); nothing to do.")

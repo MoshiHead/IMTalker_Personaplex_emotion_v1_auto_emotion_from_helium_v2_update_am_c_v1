@@ -593,7 +593,9 @@
       const dx = (w - dw) * 0.5;
       const dy = (h - dh) * 0.5;
       videoCtx.drawImage(bitmap, dx, dy, dw, dh);
-
+      // HELIUM_PLAYER_RESTORE_FIX_V1: must pair with save() above, otherwise the
+      // canvas state stack grows by one entry per frame (25/s) all session.
+      videoCtx.restore();
     }
     window.addEventListener("resize", resizeCanvasToViewport);
 
