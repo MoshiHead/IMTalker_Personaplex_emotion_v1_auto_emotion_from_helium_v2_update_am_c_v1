@@ -109,12 +109,43 @@ HELIUM_MIN_DWELL_S = 0.0
 # Live-parity defaults (same contract as Phase-B training):
 HELIUM_GATE_RMS = 0.006            # smoother only advances while assistant speaks
 HELIUM_GRU_RESET_SILENCE_S = 3.0   # GRU context resets at turn boundaries
+# V3 runtime (helium_emotion.py HELIUM_EMOTION_RUNTIME_V3), passed as env vars:
+HELIUM_BATCH_STEPS = 12            # head runs once per 0.96 s chunk (1 GPU sync, not 12)
+HELIUM_MAX_SWITCHES_PER_TURN = 1   # no mid-sentence flip-flop; <= 0 = unlimited (V2)
+HELIUM_TURN_GAP_S = 1.0            # assistant silence that ends a turn (re-allows a switch)
+
+# --- Lip-sync-safe emotion guidance (helium mode) ---------------------------
+# FM output = uncond + A_CFG*(audio - uncond) + E_CFG*(emotion - audio).
+# The cell above sets E_CFG = 3.0 (x2.0 boost for happy = 6.0) against
+# A_CFG ~1.13 WHILE SPEAKING: the expression term outweighs the lip-sync term
+# 2.7-5.3x, so the emotion drives the mouth (weak articulation, frozen grin,
+# "voice plays but the lips barely move"). The adapter was validated at a
+# 1:1 ratio (cfg 3.0 for both). The helium head also changes the emotion
+# WHILE speaking (SER only changed it between user utterances), which is what
+# exposed it. These overrides keep emotion:audio around 1.3-1.7 : 1 while
+# speaking. For a stronger idle expression raise EMOTION_CFG_SCALE_SILENCE
+# (e.g. 2.0) instead -- silence has no lip-sync to protect.
+# HELIUM_LIPSYNC_SAFE_CFG = False keeps the values from the cell above.
+HELIUM_LIPSYNC_SAFE_CFG = True
+if EMOTION_MODE == "helium" and HELIUM_LIPSYNC_SAFE_CFG:
+    EMOTION_CFG_SCALE = 1.5          # was 3.0
+    EMOTION_CFG_BOOST_HAPPY = 1.3    # was 2.0 (effective happy 1.95 instead of 6.0)
+    EMOTION_SWITCH_RAMP_CHUNKS = 3   # was 2   (softer expression switches)
+# In helium mode the head picks the emotion from the assistant's first words;
+# start neutral (a "happy" start snapped to neutral at the first spoken frame).
+# HELIUM_INITIAL_EMOTION = None keeps EMOTION from the cell above.
+HELIUM_INITIAL_EMOTION = "neutral"
+if EMOTION_MODE == "helium" and HELIUM_INITIAL_EMOTION:
+    EMOTION = HELIUM_INITIAL_EMOTION
+    EMOTION_ID = EMOTION_MAP[EMOTION]
 
 # Offline replay test on Phase-B test features (needs the emotion_head feature
 # dir on THIS pod — set EMO_FEATURES_ROOT = "" to skip):
 EMO_FEATURES_ROOT = "/workspace/emotion_head"
 RUN_REPLAY_TEST = True
 print(f"EMOTION_MODE = {EMOTION_MODE} (AUTO_EMOTION = {AUTO_EMOTION})")
+if EMOTION_MODE == "helium":
+    print(f"helium: initial={EMOTION} E_CFG={EMOTION_CFG_SCALE} happy_boost={EMOTION_CFG_BOOST_HAPPY} switch_ramp={EMOTION_SWITCH_RAMP_CHUNKS} max_switches/turn={HELIUM_MAX_SWITCHES_PER_TURN} batch={HELIUM_BATCH_STEPS}")
 """
 
 AUTH_CELL = """\
@@ -334,7 +365,7 @@ sm = hemo.HysteresisSmoother(
     ema_alpha=float(sm_cfg.get("ema_alpha", 0.4)),
     enter_margin=float(sm_cfg.get("enter_margin", 0.15)),
     min_dwell_s=float(sm_cfg.get("min_dwell_s", 1.5)))
-names = ["neutral", "angry", "happy", "sad"]
+names = ["neutral", "happy", "sad", "angry"]  # == eh_common.EMOTIONS (head class order)
 conf = np.zeros((4, 4), dtype=int)
 sw = []
 argmax_ok = argmax_n = 0
@@ -432,6 +463,9 @@ env_overrides = {
     "HELIUM_TEMPERATURE": str(HELIUM_TEMPERATURE),
     "HELIUM_GATE_RMS": str(HELIUM_GATE_RMS),
     "HELIUM_GRU_RESET_SILENCE_S": str(HELIUM_GRU_RESET_SILENCE_S),
+    "HELIUM_BATCH_STEPS": str(HELIUM_BATCH_STEPS),
+    "HELIUM_MAX_SWITCHES_PER_TURN": str(HELIUM_MAX_SWITCHES_PER_TURN),
+    "HELIUM_TURN_GAP_S": str(HELIUM_TURN_GAP_S),
     # Renderer sub-batch: frames decoded per render call. The renderer's attention
     # needs ~0.5 GiB/frame; on a loaded 32 GB 5090 only ~4.5 GiB is free after the
     # models, so a whole 24-frame chunk (12 GiB) OOMs. 8 is the safe maximum.

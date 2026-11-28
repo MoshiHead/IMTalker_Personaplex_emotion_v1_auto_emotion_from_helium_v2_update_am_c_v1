@@ -147,12 +147,14 @@ try:
     silent = np.zeros(1920, dtype="float32")
     for _ in range(10):
         mgr.feed_step(torch.randn(1, 4096), None, silent)
+    mgr.flush()  # V3 batches steps (one head pass per chunk); process the partial batch
     check(mgr.gated_steps == 0, "silence frames must not advance the smoother")
     check(mgr.steps_fed == 10, "silent steps not counted")
     check(mgr._runner.steps == 0 and mgr._runner._h is None,
           "GRU state not reset after >= reset_silence_s of silence")
     for _ in range(30):
         mgr.feed_step(torch.randn(1, 4096), None, loud)
+    mgr.flush()
     check(mgr.gated_steps == 30, "loud frames must advance the smoother")
     check(mgr._runner.steps == 30, "GRU must step on speech frames")
     check(mgr.feed_errors == 0, "feed errors must be zero")
